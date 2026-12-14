@@ -79,18 +79,31 @@ class AsyncClient(BaseClient, httpx.AsyncClient):
 
     __flow_executor__ = AsyncExecutor()
 
-    async def _send_single_request(self, request):
-        # anyio.fail_after seems to raise a TimeoutError even when the task is cancelled
-        # from the outside rather than because it reaches the deadline
-        # This is then translated into a PoolTimeout by httpx, even though the
-        # connection pool has plenty of availability
-        # We can prevent this while still allowing the request to appear cancelled from
-        # the outside by shielding the request coroutine
-        # This will mean that the request will continue until it is fulfilled, even if
-        # nothing is waiting for it, but means PoolTimeouts will only be raised when
-        # we genuinely fail to get a connection from the pool
-        # As per the advice in the docs for shield, we maintain a reference to the
-        # wrapped coroutine to avoid it being garbage collected too early
-        coro = super()._send_single_request(request)
-        response = await asyncio.shield(coro)
-        return response
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._response_cleanup_tasks: set[asyncio.Task[None]] = set()
+
+    async def _send_single_request(self, request: httpx.Request) -> httpx.Response:
+        # Keep caller cancellation out of the transport because it can otherwise
+        # surface as a spurious PoolTimeout.
+        request_task = asyncio.create_task(super()._send_single_request(request))
+        try:
+            return await asyncio.shield(request_task)
+        except asyncio.CancelledError:
+            # The caller will never receive the response. Keep the cleanup task
+            # alive until it can close the response and release the connection.
+            cleanup_task = asyncio.create_task(
+                self._close_undelivered_response(request_task)
+            )
+            self._response_cleanup_tasks.add(cleanup_task)
+            cleanup_task.add_done_callback(self._response_cleanup_tasks.discard)
+            raise
+
+    async def _close_undelivered_response(
+        self, request_task: asyncio.Task[httpx.Response]
+    ) -> None:
+        try:
+            response = await request_task
+            await response.aclose()
+        except Exception:
+            logger.debug("Error cleaning up a cancelled HTTP request", exc_info=True)
